@@ -2,9 +2,11 @@ import streamlit as st
 import pandas as pd
 import numpy as np
 import plotly.express as px
-from sklearn.metrics.pairwise import cosine_similarity
+import joblib
 import warnings
 warnings.filterwarnings('ignore')
+
+MODEL_DIR = 'model'
 
 # ─── Page Config ───
 st.set_page_config(
@@ -43,57 +45,69 @@ div[data-testid="stMarkdownContainer"] h2, h3 { color: #c4b5fd; }
 </style>
 """, unsafe_allow_html=True)
 
-# ─── Data Loading ───
-@st.cache_data
-def load_and_clean():
-    df = pd.read_csv('ratings.csv')
-    df.columns = ['user_id', 'prod_id', 'rating', 'timestamp']
-    df.drop('timestamp', axis=1, inplace=True)
-    uc = df['user_id'].value_counts()
-    df = df[df['user_id'].isin(uc[uc >= 50].index)]
-    pc = df['prod_id'].value_counts()
-    df = df[df['prod_id'].isin(pc[pc >= 5].index)].copy()
-    return df
+# ─── Load saved model artifacts ───
+@st.cache_resource
+def load_model():
+    model = joblib.load(f'{MODEL_DIR}/rf_model.pkl')
+    le_user = joblib.load(f'{MODEL_DIR}/le_user.pkl')
+    le_prod = joblib.load(f'{MODEL_DIR}/le_prod.pkl')
+    metrics = joblib.load(f'{MODEL_DIR}/metrics.pkl')
+    return model, le_user, le_prod, metrics
 
 @st.cache_data
-def build_user_item(df):
-    ui = df.pivot_table(index='user_id', columns='prod_id', values='rating', fill_value=0)
-    sim = cosine_similarity(ui)
-    sim_df = pd.DataFrame(sim, index=ui.index, columns=ui.index)
-    return ui, sim_df
+def load_data():
+    df = pd.read_csv(f'{MODEL_DIR}/cleaned_data.csv')
+    prod_stats = pd.read_csv(f'{MODEL_DIR}/prod_stats.csv', index_col=0)
+    user_stats = pd.read_csv(f'{MODEL_DIR}/user_stats.csv', index_col=0)
+    return df, prod_stats, user_stats
 
-def recommend(user_id, ui, sim_df, n=2):
-    if user_id not in sim_df.index:
+# ─── Recommendation function ───
+def recommend_products(user_id, model, le_user, df, prod_stats, user_stats, n=2):
+    """Use the saved Random Forest model to predict ratings for unrated products."""
+    if user_id not in user_stats.index:
         return pd.DataFrame()
-    top_sim = sim_df[user_id].sort_values(ascending=False).iloc[1:11]
-    rated = ui.loc[user_id]
-    unrated = rated[rated == 0].index
-    scores = {}
-    for p in unrated:
-        s, w = 0.0, 0.0
-        for su, sv in top_sim.items():
-            if ui.loc[su, p] > 0:
-                s += sv * ui.loc[su, p]
-                w += sv
-        if w > 0:
-            scores[p] = s / w
-    recs = sorted(scores.items(), key=lambda x: x[1], reverse=True)[:n]
-    return pd.DataFrame(recs, columns=['Product ID', 'Predicted Rating'])
 
-# ─── Load data ───
-df = load_and_clean()
+    user_info = user_stats.loc[user_id]
+    rated_products = set(df[df['user_id'] == user_id]['prod_id'])
+    unrated = prod_stats[~prod_stats.index.isin(rated_products)].copy()
 
+    if unrated.empty:
+        return pd.DataFrame()
+
+    unrated['user_enc'] = user_info['user_enc']
+    unrated['user_avg'] = user_info['user_avg']
+    unrated['user_count'] = user_info['user_count']
+
+    features = ['user_enc', 'prod_enc', 'user_avg', 'prod_avg', 'user_count', 'prod_count']
+    predictions = model.predict(unrated[features])
+    predictions = np.clip(predictions, 1, 5)
+
+    unrated['predicted_rating'] = predictions
+    top = unrated.nlargest(n, 'predicted_rating')
+
+    return pd.DataFrame({
+        'Product ID': top.index,
+        'Predicted Rating': top['predicted_rating'].values
+    })
+
+# ─── Load everything ───
+model, le_user, le_prod, metrics = load_model()
+df, prod_stats, user_stats = load_data()
+all_users = sorted(user_stats.index.tolist())
+
+# ─── UI ───
 st.markdown("# 🎯 Product Recommendation Engine")
-st.markdown("*Enter a User ID to get the **2 best product recommendations** via cosine similarity collaborative filtering*")
+st.markdown("*Enter a User ID → a pre-trained **Random Forest ML model** predicts the 2 best products*")
 
-with st.spinner("Building user-item matrix & computing similarity..."):
-    ui, sim_df = build_user_item(df)
-
-all_users = list(ui.index)
+# Model metrics
+c1, c2, c3 = st.columns(3)
+c1.markdown(f'<div class="metric-card"><h2>Random Forest</h2><p>ML MODEL (PRE-TRAINED)</p></div>', unsafe_allow_html=True)
+c2.markdown(f'<div class="metric-card"><h2>{metrics["mae"]:.3f}</h2><p>MEAN ABSOLUTE ERROR</p></div>', unsafe_allow_html=True)
+c3.markdown(f'<div class="metric-card"><h2>{metrics["r2"]:.3f}</h2><p>R² SCORE</p></div>', unsafe_allow_html=True)
 
 st.markdown("---")
 
-# ── Input Section ──
+# Input
 st.markdown("### 🔎 Predict Best Products for a User")
 col_input, col_btn = st.columns([3, 1])
 with col_input:
@@ -107,23 +121,21 @@ with col_btn:
     st.markdown("<br>", unsafe_allow_html=True)
     predict_clicked = st.button("🚀 Recommend Top 2 Products", use_container_width=True)
 
-# Show sample user IDs for reference
 with st.expander("📋 Browse valid User IDs (first 50)"):
     st.code("\n".join(all_users[:50]), language=None)
 
-# ── Prediction Results ──
+# Results
 if predict_clicked:
-    if user_input not in sim_df.index:
-        st.error(f"❌ User ID **{user_input}** not found in the dataset. Please enter a valid user ID.")
+    if user_input not in user_stats.index:
+        st.error(f"❌ User ID **{user_input}** not found. Please enter a valid user ID.")
     else:
-        with st.spinner("Computing recommendations..."):
-            recs = recommend(user_input, ui, sim_df, n=2)
+        with st.spinner("🧠 Model predicting..."):
+            recs = recommend_products(user_input, model, le_user, df, prod_stats, user_stats, n=2)
 
         if not recs.empty:
             st.markdown("---")
-            st.success(f"✅ Top 2 recommended products for **{user_input}**")
+            st.success(f"✅ Top 2 ML-predicted products for **{user_input}**")
 
-            # Product cards
             c1, c2 = st.columns(2)
             for i, (col, row) in enumerate(zip([c1, c2], recs.itertuples())):
                 rank = i + 1
@@ -138,24 +150,22 @@ if predict_clicked:
                 </div>
                 """, unsafe_allow_html=True)
 
-            # Bar chart
             fig = px.bar(
                 recs, x='Product ID', y='Predicted Rating',
                 color='Predicted Rating', color_continuous_scale='Viridis',
-                title="Predicted Ratings for Top 2 Products",
+                title="ML Model — Predicted Ratings for Top 2 Products",
                 text=recs['Predicted Rating'].round(2)
             )
             fig.update_traces(textposition='outside')
             fig.update_layout(
                 template='plotly_dark', paper_bgcolor='rgba(0,0,0,0)',
-                plot_bgcolor='rgba(0,0,0,0)', yaxis_range=[0, 5.5],
-                height=400
+                plot_bgcolor='rgba(0,0,0,0)', yaxis_range=[0, 5.5], height=400
             )
             st.plotly_chart(fig, use_container_width=True)
         else:
             st.warning("No recommendations could be generated for this user.")
 
-        # ── User's Rating History ──
+        # User's rating history
         st.markdown("---")
         st.markdown(f"### 📜 Rating History for **{user_input}**")
         user_ratings = df[df['user_id'] == user_input][['prod_id', 'rating']].sort_values('rating', ascending=False)
@@ -164,18 +174,3 @@ if predict_clicked:
         c2.metric("Average Rating", f"{user_ratings['rating'].mean():.2f}")
         c3.metric("Most Given Rating", int(user_ratings['rating'].mode().iloc[0]))
         st.dataframe(user_ratings.head(20).reset_index(drop=True), use_container_width=True)
-
-        # ── Similar Users ──
-        st.markdown(f"### 👥 Top 10 Most Similar Users")
-        top_similar = sim_df[user_input].sort_values(ascending=False).iloc[1:11]
-        fig = px.bar(
-            x=top_similar.index, y=top_similar.values,
-            color=top_similar.values, color_continuous_scale='Plasma',
-            title=f"Cosine Similarity — Users Most Similar to {user_input}"
-        )
-        fig.update_layout(
-            template='plotly_dark', paper_bgcolor='rgba(0,0,0,0)',
-            plot_bgcolor='rgba(0,0,0,0)',
-            xaxis_title="User ID", yaxis_title="Cosine Similarity"
-        )
-        st.plotly_chart(fig, use_container_width=True)
